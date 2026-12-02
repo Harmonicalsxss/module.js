@@ -13,7 +13,7 @@ Scope and limits
 |---|----------|--------|---------|
 | S1 | High (design) | | Roblox account secrets sent to the server: username + password (`retrieveAccountCookie`), the `.ROBLOSECURITY` cookie (`addAccountCookie` / `updateAccountCookie`), and the Roblox 2FA setup key (`twoFactorKey`). The cookie is also returned to the browser in `accountData{cookie proxy}`. |
 | S2 | High (design) | | Sellers paste live payment secrets into the page: Stripe `sk_live_…` (`enableStripe`, `enableStripeCheckout`), PayPal client secret (`enablePaypal`), VersatilePay API key. |
-| S3 | **Critical** | **VERIFIED** | CSRF + data theft via CORS misconfiguration. The server reflects **arbitrary origins** in `Access-Control-Allow-Origin` while returning `access-control-allow-credentials: true`. Nuclei confirmed with test origin `https://jwrkaro.place`. Any website can make authenticated GraphQL requests and read the full response (account data, balances, purchase history). State-changing operations are declared as GraphQL `query` (not `mutation`), and the API executes queries via GET (`GET /graphql?query={__typename}` returns data). The session cookie `RBXSESSION` is **not HttpOnly** (`document.cookie` exposes it). Combined: any XSS or any third-party page (if `SameSite=None`) can steal the session token, exfiltrate data, and execute money-moving operations. |
+| S3 | **High** | **VERIFIED** | CORS subdomain reflection + CSRF. The server reflects **any `*.ro.place` subdomain** in `Access-Control-Allow-Origin` with `access-control-allow-credentials: true`. Curl confirmed: `Origin: https://evil.ro.place` → reflected; `Origin: https://evil.com` → not reflected; `Origin: https://evil.place` → not reflected. This means any XSS on any `*.ro.place` subdomain, or a subdomain takeover of a dangling DNS record, gives an attacker full authenticated API access (data exfiltration + state changes). The SSL cert SAN includes `*.ro.place` and `admin.earn.ro.place`. State-changing operations are declared as GraphQL `query` (not `mutation`), and the API executes queries via GET (`GET /graphql?query={__typename}` returns data). The session cookie `RBXSESSION` is **not HttpOnly** (`document.cookie` exposes it). Combined with S5/S8 XSS vectors on the main site (same-site): session theft and data exfiltration. Cross-site CSRF via browser PoC was blocked (SameSite likely Lax by default), limiting the attack to same-site origins. |
 | S4 | High | VERIFY-SERVER | Client sends identity and price fields: `customerId`, `userId`, `amount`, `accountId`. **Partial verification**: item purchases use a server-issued `purchaseToken` with no client price field (server-priced, safe). `initiateFundsPurchase` sends client `$amount: Int!`, `$customerId: Long!`, `$sellerId: Long!` — the server must validate these. Fee constants are shipped in the bundle (`REACT_APP_SERVICE_FEE…`), check the server never reads them from the request. |
 | S5 | Medium | | Server-supplied URLs are navigated to without checking scheme or host: `window.location.href = redirectUrl` (PayPal, Stripe Checkout, VersatilePay, Whop, Versatile), `window.open(redirectUrl)`, and `<iframe src={redirectUrl}>` for Stripe 3DS. A `javascript:` or attacker URL from a compromised API or MITM becomes XSS or phishing. |
 | S6 | Medium | | Stripe 3DS `message` listener (`ze`) never checks `event.origin` or `event.source`. It accepts any window's message that carries the right `paymentIntentId`, and it uses the message's `clientSecret`. Mitigated by server re-verification, but it should not rely on that. |
@@ -136,8 +136,8 @@ case 'CLOSE_DIALOG':
 ```
 Clear the same fields after a successful add or update.
 
-### S3 (CRITICAL — CORS + CSRF + session theft)
-**Fix CORS immediately.** The server currently reflects any `Origin` header back in `Access-Control-Allow-Origin` with `credentials: true`. This must be an explicit allowlist:
+### S3 (HIGH — CORS subdomain reflection + CSRF + session theft)
+**Fix CORS immediately.** The server reflects any `*.ro.place` subdomain origin back in `Access-Control-Allow-Origin` with `credentials: true`. Curl verified: `Origin: https://evil.ro.place` → reflected; `evil.com` / `evil.place` → not reflected. This must be an explicit allowlist (not a suffix/regex match):
 ```js
 // Express middleware
 const ALLOWED_ORIGINS = new Set(['https://ro.place', 'https://www.ro.place']);
@@ -251,7 +251,7 @@ currency({ fetchPolicy: 'no-cache' }).then(…).catch(() => {});
 - Use one shared constants map for method names, not string literals.
 
 ## Suggested order of work
-1. **S3 CORS fix** (minutes of server work, closes the most dangerous hole — arbitrary-origin credential reflection). Set `HttpOnly; SameSite=Lax; Secure` on `RBXSESSION` in the same deploy.
+1. **S3 CORS fix** (minutes of server work — replace subdomain regex/suffix match with explicit origin allowlist). Set `HttpOnly; SameSite=Lax; Secure` on `RBXSESSION` in the same deploy.
 2. **S14 security headers** (Cloudflare page rules or Express middleware — an hour at most). Adds CSP, HSTS, X-Frame-Options.
 3. **S15 TLS** (Cloudflare dashboard: set minimum TLS to 1.2 — one click).
 4. **S4 server authz** (verify `initiateFundsPurchase` amount/identity handling).
@@ -260,6 +260,24 @@ currency({ fetchPolicy: 'no-cache' }).then(…).catch(() => {});
 7. B6, B1, B3, B7 (visible Safari and UX breakage).
 8. The rest.
 
+## Verified test results (2 Dec 2026)
+
+| Test | Method | Result |
+|------|--------|--------|
+| `document.cookie.includes('RBXSESSION')` | Safari Console | `true` — cookie is **not HttpOnly** |
+| `GET /graphql?query={__typename}` | Browser | `{"data":{"__typename":"Query"}}` — **GET executes queries** |
+| `GET /graphql?query={maintenanceInfo}` | Browser | `{"data":{"maintenanceInfo":false}}` — public data via GET |
+| CORS `Origin: https://evil.ro.place` | curl | `access-control-allow-origin: https://evil.ro.place` — **subdomain reflected** |
+| CORS `Origin: https://evil.com` | curl | No `access-control-allow-origin` — not reflected |
+| CORS `Origin: https://evil.place` | curl | No `access-control-allow-origin` — not reflected |
+| CORS `Origin: https://ro.place` | curl | `access-control-allow-origin: https://ro.place` — reflected |
+| Cross-origin fetch from `claudeusercontent.com` | Browser PoC | **Blocked** — browser did not send credentials cross-site |
+| `access-control-allow-credentials` | All requests | `true` on every response |
+| Raffle `fetchUserRaffleInfo` with unknown user | Browser | `USERNAME_DOES_NOT_EXIST` — **enumeration oracle** |
+| Nuclei scan | Kali | 34 findings: alias batching, field suggestions, missing headers, TLS 1.0/1.1, multiple GraphQL endpoints |
+| SSL cert SAN | Nuclei | `*.ro.place`, `admin.earn.ro.place`, `ro.place` |
+
 ## Open verification items
-- **SameSite attribute on RBXSESSION**: Not yet directly observed. Check via browser DevTools (Application > Cookies) or the `Set-Cookie` response header on login. If `SameSite=None`, the CORS vuln is exploitable from any third-party page without any user interaction beyond being logged in. If `Lax` or unset (browser defaults to Lax), cross-site `fetch` won't send the cookie, but top-level navigations and form POSTs still will.
+- **SameSite attribute on RBXSESSION**: Browser PoC from `claudeusercontent.com` was blocked (cookie not sent cross-site), consistent with `SameSite=Lax` (browser default). Not yet directly confirmed via cookie inspector. The CORS subdomain reflection is exploitable from same-site origins regardless of SameSite.
 - **`initiateFundsPurchase` server validation**: Does the server trust client-supplied `amount`, `customerId`, `sellerId`? Test with a controlled initiate-only probe (do not complete payment).
+- **Subdomain takeover scan**: Check whether any `*.ro.place` DNS records point to unclaimed services (dangling CNAMEs). A takeover would give the attacker a trusted CORS origin.

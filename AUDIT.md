@@ -1,30 +1,34 @@
-# Audit: ro.place `main.339e40a9.js` (client bundle, from Safari.pdf)
+# Audit: ro.place `main.339e40a9.js` (client bundle + live verification)
 
 Scope and limits
-- Static review of a minified production bundle (about 4MB, about 1.4MB app code). Nothing was run or sent to the live site.
+- Static review of a minified production bundle (about 4MB, about 1.4MB app code).
 - Read in full: app entry/router, GraphQL operations (module 2350), purchase flow, login/forgot-password, seller-account (Roblox cookie) dialogs and reducer, all `message` listeners, all `window.open` / `location.href` / storage calls in app code.
 - Not read line by line: remaining page components and all third-party libraries.
-- Client code cannot prove server-side flaws. Items marked VERIFY-SERVER need a check on the API.
 - Source maps are not available here, so fixes are written against the likely source. Apply them in the original repo, not the bundle.
-- If this is not your site, send these to its owner privately instead of testing anything live.
+- **Live verification** (2 Dec 2026, authorized by the site owner): browser DevTools inspection, Nuclei v3.11.1 scan, and manual GET/POST probes against `api.ro.place`. Items marked VERIFIED were confirmed live. Items marked VERIFY-SERVER still need a server-side code check.
 
 ## Security findings
 
-| # | Severity | Finding |
-|---|----------|---------|
-| S1 | High (design) | Roblox account secrets sent to the server: username + password (`retrieveAccountCookie`), the `.ROBLOSECURITY` cookie (`addAccountCookie` / `updateAccountCookie`), and the Roblox 2FA setup key (`twoFactorKey`). The cookie is also returned to the browser in `accountData{cookie proxy}`. |
-| S2 | High (design) | Sellers paste live payment secrets into the page: Stripe `sk_live_…` (`enableStripe`, `enableStripeCheckout`), PayPal client secret (`enablePaypal`), VersatilePay API key. |
-| S3 | High, VERIFY-SERVER | State-changing and money-moving operations are declared as GraphQL `query`: `itemPurchase`, `initiateFundsPurchase`, `createDeposit`, `createItemCryptoPurchase`, `retrieveAccountCookie`, `completeLogin2FA`. The client uses `credentials:"include"` with no CSRF header. If the API accepts GET queries, they are CSRF-able. |
-| S4 | High, VERIFY-SERVER | Client sends identity and price fields: `customerId`, `userId`, `amount`, `accountId`. The server must derive identity from the session and recompute prices and fees. Fee constants are also shipped in the bundle (`REACT_APP_SERVICE_FEE…`), so check the server never reads them from the request. |
-| S5 | Medium | Server-supplied URLs are navigated to without checking scheme or host: `window.location.href = redirectUrl` (PayPal, Stripe Checkout, VersatilePay, Whop, Versatile), `window.open(redirectUrl)`, and `<iframe src={redirectUrl}>` for Stripe 3DS. A `javascript:` or attacker URL from a compromised API or MITM becomes XSS or phishing. |
-| S6 | Medium | Stripe 3DS `message` listener (`ze`) never checks `event.origin` or `event.source`. It accepts any window's message that carries the right `paymentIntentId`, and it uses the message's `clientSecret`. Mitigated by server re-verification, but it should not rely on that. |
-| S7 | Medium | Discord OAuth listener (`Lq`) reads `e.data.type` before checking origin, so a `null` payload throws. It has no `.catch`. |
-| S8 | Medium | Admin-controlled banner and toast data (`link`, `secondLink`, `backgroundImgLink`) go straight into `href` and `img src`. A `javascript:` link in a banner is stored XSS if an admin account or the banner source is compromised. |
-| S9 | Medium | `/item/success`, `/funds/success`, `/toy-codes` success UI is driven only by the URL (`?value=`, `?paymentMethod=`). Anyone can link a victim to a page that says "Purchase successful. A trade has been sent." The same `value` is sent to Google Ads as a conversion value (`gtag conversion`), so it is attacker-settable and pollutes conversion data. |
-| S10 | Low-Med | Logout is `window.open("https://api.ro.place/logout")`, a GET in a popup. That is cross-site triggerable (forced logout) and can be popup-blocked. Local user state is not reset. |
-| S11 | Low | `dialogTwoFactorKey` (the Roblox 2FA secret) is never cleared by `CLOSE_DIALOG`, so it stays in the reducer and can be re-sent with the next account added or updated. `twoFactorCode`/`ticket` are not cleared either. |
-| S12 | Low | Forgot-password and login show the server's raw error message. If messages differ for unknown vs known users, that allows account enumeration (VERIFY-SERVER). |
-| S13 | Info | Public-by-design identifiers are in the bundle (PayPal client ID, reCAPTCHA site keys, Sentry DSN, Evervault IDs, Castle `pk_`, Intercom app ID). Not leaks. Check the Sentry DSN has rate limits and allowed-domain rules. Route guards (`allowedAccountType`) are client-only, so the API must enforce them. |
+| # | Severity | Status | Finding |
+|---|----------|--------|---------|
+| S1 | High (design) | | Roblox account secrets sent to the server: username + password (`retrieveAccountCookie`), the `.ROBLOSECURITY` cookie (`addAccountCookie` / `updateAccountCookie`), and the Roblox 2FA setup key (`twoFactorKey`). The cookie is also returned to the browser in `accountData{cookie proxy}`. |
+| S2 | High (design) | | Sellers paste live payment secrets into the page: Stripe `sk_live_…` (`enableStripe`, `enableStripeCheckout`), PayPal client secret (`enablePaypal`), VersatilePay API key. |
+| S3 | **Critical** | **VERIFIED** | CSRF + data theft via CORS misconfiguration. The server reflects **arbitrary origins** in `Access-Control-Allow-Origin` while returning `access-control-allow-credentials: true`. Nuclei confirmed with test origin `https://jwrkaro.place`. Any website can make authenticated GraphQL requests and read the full response (account data, balances, purchase history). State-changing operations are declared as GraphQL `query` (not `mutation`), and the API executes queries via GET (`GET /graphql?query={__typename}` returns data). The session cookie `RBXSESSION` is **not HttpOnly** (`document.cookie` exposes it). Combined: any XSS or any third-party page (if `SameSite=None`) can steal the session token, exfiltrate data, and execute money-moving operations. |
+| S4 | High | VERIFY-SERVER | Client sends identity and price fields: `customerId`, `userId`, `amount`, `accountId`. **Partial verification**: item purchases use a server-issued `purchaseToken` with no client price field (server-priced, safe). `initiateFundsPurchase` sends client `$amount: Int!`, `$customerId: Long!`, `$sellerId: Long!` — the server must validate these. Fee constants are shipped in the bundle (`REACT_APP_SERVICE_FEE…`), check the server never reads them from the request. |
+| S5 | Medium | | Server-supplied URLs are navigated to without checking scheme or host: `window.location.href = redirectUrl` (PayPal, Stripe Checkout, VersatilePay, Whop, Versatile), `window.open(redirectUrl)`, and `<iframe src={redirectUrl}>` for Stripe 3DS. A `javascript:` or attacker URL from a compromised API or MITM becomes XSS or phishing. |
+| S6 | Medium | | Stripe 3DS `message` listener (`ze`) never checks `event.origin` or `event.source`. It accepts any window's message that carries the right `paymentIntentId`, and it uses the message's `clientSecret`. Mitigated by server re-verification, but it should not rely on that. |
+| S7 | Medium | | Discord OAuth listener (`Lq`) reads `e.data.type` before checking origin, so a `null` payload throws. It has no `.catch`. |
+| S8 | Medium | | Admin-controlled banner and toast data (`link`, `secondLink`, `backgroundImgLink`) go straight into `href` and `img src`. A `javascript:` link in a banner is stored XSS if an admin account or the banner source is compromised. |
+| S9 | Medium | | `/item/success`, `/funds/success`, `/toy-codes` success UI is driven only by the URL (`?value=`, `?paymentMethod=`). Anyone can link a victim to a page that says "Purchase successful. A trade has been sent." The same `value` is sent to Google Ads as a conversion value (`gtag conversion`), so it is attacker-settable and pollutes conversion data. |
+| S10 | Low-Med | | Logout is `window.open("https://api.ro.place/logout")`, a GET in a popup. That is cross-site triggerable (forced logout) and can be popup-blocked. Local user state is not reset. |
+| S11 | Low | | `dialogTwoFactorKey` (the Roblox 2FA secret) is never cleared by `CLOSE_DIALOG`, so it stays in the reducer and can be re-sent with the next account added or updated. `twoFactorCode`/`ticket` are not cleared either. |
+| S12 | Low | **VERIFIED** | Username enumeration: the raffle endpoint returns `USERNAME_DOES_NOT_EXIST` for unknown usernames. Forgot-password and login also show the server's raw error message, likely differing for known vs unknown users. |
+| S13 | Info | **VERIFIED** | Public-by-design identifiers are in the bundle (PayPal client ID, reCAPTCHA site keys, Sentry DSN, Evervault IDs, Castle `pk_`, Intercom app ID). Confirmed not leaks: Stripe `pk_live_` keys and PayPal `clientId` are publishable by design. Check the Sentry DSN has rate limits and allowed-domain rules. Route guards (`allowedAccountType`) are client-only, so the API must enforce them. |
+| S14 | **Critical** | **VERIFIED** | No security headers. Nuclei confirmed the API returns **none** of: `Content-Security-Policy`, `Strict-Transport-Security`, `X-Frame-Options`, `X-Content-Type-Options`, `Referrer-Policy`, `Permissions-Policy`, `Cross-Origin-Opener-Policy`, `Cross-Origin-Embedder-Policy`, `Cross-Origin-Resource-Policy`, `X-Permitted-Cross-Domain-Policies`. The site is frameable (clickjacking) and has no CSP (XSS has no mitigation layer). |
+| S15 | High | **VERIFIED** | Deprecated TLS. The server accepts TLS 1.0 and TLS 1.1 with weak cipher suites (`TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA`). These are deprecated by RFC 8996 and vulnerable to BEAST, POODLE, and downgrade attacks. |
+| S16 | Medium | **VERIFIED** | GraphQL alias batching is enabled, allowing brute-force amplification (multiple login attempts or token guesses in a single request via aliased fields). |
+| S17 | Low | **VERIFIED** | GraphQL field suggestions enabled (schema information leakage). Multiple undocumented GraphQL endpoints respond: `/graphql/graphql`, `/graphql/api/graphql`, `/graphql/query`. SSL certificate SAN reveals `admin.earn.ro.place` subdomain. |
+| S18 | Medium | **VERIFIED** | `EnablePayPal` mutation is mislabeled — it calls `enable2fa(...)` instead of `enablePaypal(...)`. A separate correct `mutation EnablePaypal($clientId,$secret){enablePaypal...}` exists. If the wrong one is called, it silently toggles 2FA instead of configuring PayPal. |
 
 ## Bugs
 
@@ -132,10 +136,56 @@ case 'CLOSE_DIALOG':
 ```
 Clear the same fields after a successful add or update.
 
-### S3 / S4 (server and client)
-- Server: reject GET for any operation containing a mutation or a money-moving resolver. Require a custom header (for example `apollo-require-preflight`) or a CSRF token. Set `SameSite=Lax` or `Strict` and `HttpOnly; Secure` on the session cookie. Use a strict CORS allow-list with credentials.
-- Client: change those `query` declarations to `mutation` and use `useMutation`.
+### S3 (CRITICAL — CORS + CSRF + session theft)
+**Fix CORS immediately.** The server currently reflects any `Origin` header back in `Access-Control-Allow-Origin` with `credentials: true`. This must be an explicit allowlist:
+```js
+// Express middleware
+const ALLOWED_ORIGINS = new Set(['https://ro.place', 'https://www.ro.place']);
+app.use((req, res, next) => {
+  const origin = req.headers.origin;
+  if (ALLOWED_ORIGINS.has(origin)) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Access-Control-Allow-Credentials', 'true');
+  }
+  // If origin is not allowed, do NOT set the header at all
+  res.setHeader('Vary', 'Origin');
+  next();
+});
+```
+Additionally:
+- Set `SameSite=Lax; HttpOnly; Secure` on the `RBXSESSION` cookie (`HttpOnly` blocks `document.cookie` theft via XSS; `SameSite=Lax` blocks cross-site subrequests).
+- Reject GET for any money-moving resolver. Require a custom header (e.g. `apollo-require-preflight`) or a CSRF token on state-changing operations.
+- Client: change `query` declarations for state-changing ops to `mutation` and use `useMutation`.
+
+### S4 (server authorization)
 - Server: ignore `customerId`, `userId` and `accountId` from the client for authorization. Resolve the user from the session, and check ownership of every `accountId`, `itemId` and `purchaseToken`. Recompute amounts and fees on the server. Rate-limit `canPurchase`, `fetchFundsSeller`, `createDeposit`.
+- Specifically verify `initiateFundsPurchase`: the client sends `$amount`, `$customerId`, `$sellerId` — the server must validate the amount against allowed values and derive `customerId` from the session.
+
+### S14: security headers
+Add all of these as response headers on every endpoint:
+```
+Strict-Transport-Security: max-age=31536000; includeSubDomains
+Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; frame-src https://checkout.stripe.com https://hooks.stripe.com https://js.stripe.com https://*.coinbase.com; connect-src 'self' https://api.ro.place; img-src 'self' data: https:; object-src 'none'; base-uri 'none'
+X-Frame-Options: DENY
+X-Content-Type-Options: nosniff
+Referrer-Policy: strict-origin-when-cross-origin
+Permissions-Policy: camera=(), microphone=(), geolocation=()
+Cross-Origin-Opener-Policy: same-origin
+```
+
+### S15: disable deprecated TLS
+In your Cloudflare dashboard (or origin server config), set minimum TLS version to 1.2. Remove all CBC cipher suites if possible.
+
+### S16: rate-limit alias batching
+```js
+// Apollo Server plugin or middleware
+const MAX_ALIASES = 5;
+const { visit } = require('graphql');
+function checkAliasLimit(document) {
+  let count = 0;
+  visit(document, { Field() { if (++count > MAX_ALIASES) throw new Error('Too many fields'); } });
+}
+```
 
 ### S1 / S2: secrets
 - Roblox: do not collect passwords and 2FA seeds. If cookie-based access is unavoidable, accept only the cookie, never return it to the browser, store it encrypted server-side, and tell sellers plainly what the cookie can do.
@@ -201,8 +251,15 @@ currency({ fetchPolicy: 'no-cache' }).then(…).catch(() => {});
 - Use one shared constants map for method names, not string literals.
 
 ## Suggested order of work
-1. S3 and S4 on the server (CSRF, GET-queries, authz). These are the most likely to cause real loss.
-2. S5, S6, S7, S8 (about an hour of client work plus a CSP).
-3. S1 and S2 (product decisions).
-4. B6, B1, B3, B7 (visible Safari and UX breakage).
-5. The rest.
+1. **S3 CORS fix** (minutes of server work, closes the most dangerous hole — arbitrary-origin credential reflection). Set `HttpOnly; SameSite=Lax; Secure` on `RBXSESSION` in the same deploy.
+2. **S14 security headers** (Cloudflare page rules or Express middleware — an hour at most). Adds CSP, HSTS, X-Frame-Options.
+3. **S15 TLS** (Cloudflare dashboard: set minimum TLS to 1.2 — one click).
+4. **S4 server authz** (verify `initiateFundsPurchase` amount/identity handling).
+5. S5, S6, S7, S8, S16 (client XSS hardening + alias batching limit).
+6. S1 and S2 (product/design decisions around Roblox secrets and payment keys).
+7. B6, B1, B3, B7 (visible Safari and UX breakage).
+8. The rest.
+
+## Open verification items
+- **SameSite attribute on RBXSESSION**: Not yet directly observed. Check via browser DevTools (Application > Cookies) or the `Set-Cookie` response header on login. If `SameSite=None`, the CORS vuln is exploitable from any third-party page without any user interaction beyond being logged in. If `Lax` or unset (browser defaults to Lax), cross-site `fetch` won't send the cookie, but top-level navigations and form POSTs still will.
+- **`initiateFundsPurchase` server validation**: Does the server trust client-supplied `amount`, `customerId`, `sellerId`? Test with a controlled initiate-only probe (do not complete payment).

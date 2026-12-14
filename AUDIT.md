@@ -206,3 +206,86 @@ currency({ fetchPolicy: 'no-cache' }).then(…).catch(() => {});
 3. S1 and S2 (product decisions).
 4. B6, B1, B3, B7 (visible Safari and UX breakage).
 5. The rest.
+
+---
+
+# Audit: simplicitygift.com (Shopify theme, "honeybloom-theme-v1" / Dawn 15.3.0 base)
+
+Scope and limits
+- Passive review of the live, publicly served storefront only: homepage markup, response headers, and the theme's JS assets fetched directly from `www.simplicitygift.com/cdn/shop/t/2/assets/*`. Nothing was run against the store, no login, no checkout, no cart mutation, no scanning.
+- The theme is a child of Shopify's own Dawn reference theme. The stock Dawn/Shopify-platform files (`cart.js`, `cart-drawer.js`, `cart-notification.js`, `global.js`, `predictive-search.js`, `product-form.js`, `quick-add.js`, `details-disclosure.js`, `details-modal.js`, `localization-form.js`, `search-form.js`, `animations.js`, `constants.js`, `pubsub.js`, `quantity-popover.js`) were checked for whether they'd been modified, not re-audited line by line: that code is upstream Shopify/Dawn, already widely reviewed, and unmodified here.
+- Two theme assets are merchant/developer-added, not part of stock Dawn, and use a distinct `pp-` class prefix: `cart-upsell.js` (a "You may also like" cart-drawer widget) and `free-shipping-bar.js`. Both were read in full.
+- Platform-level controls (session cookie flags, CSP, HSTS, `X-Frame-Options`) are Shopify's, not the merchant's, and were only checked for presence.
+- `cdn.shopify.com/storefront/standard-actions.js` and the other `cdn.shopify.com`/`shopifycloud` assets are Shopify-hosted platform code, out of scope.
+- If this is not your site, send these to its owner privately instead of testing anything live.
+
+## Security findings
+
+| # | Severity | Finding |
+|---|----------|---------|
+| T1 | Medium | `cart-upsell.js` `render()` builds each "You may also like" card by concatenating `product.title` and `product.url` straight into an `innerHTML` string, with no HTML-escaping (only the `alt` attribute escapes `"`). Anyone who can set a product's title in Shopify admin — any staff account, any installed app with `write_products` scope, or, per the storefront's own "Product Vendor Application" form in the footer, a vendor whose submission becomes a live product — gets **stored XSS** against every shopper who opens the cart drawer while that product is recommended. `product.url` is also interpolated into an unescaped `href="..."`, so a `"` in a handle would break out of the attribute too (lower likelihood, since handles are normally slugified by Shopify, but nothing in this code enforces it). |
+| T2 | Info | The shop's CSP (`block-all-mixed-content; frame-ancestors 'none'; upgrade-insecure-requests;`) sets no `script-src`, so it gives no defense-in-depth against T1 — fixing the escaping is the actual fix, not the CSP. |
+| T3 | Low | Footer links to `http://www.funkybrims.com` and `http://www.funktified.com` use plain HTTP instead of HTTPS. |
+
+## Bugs
+
+| # | Where | Bug |
+|---|-------|-----|
+| B1 | Product card markup, sold-out state | When a variant is sold out, the price block renders the same price twice (`price__regular` and `price__sale` both show the identical amount) with an empty `<s>` tag in between — the "sale" block isn't excluded when there's no real compare-at price on a sold-out item. Cosmetic only. |
+
+## Fixes
+
+### T1: escape before building the HTML string
+```js
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+// in render(), replace the string-concatenation with escaped values:
+html += '<div class="pp-upsell__card">'
+  + '<a href="' + escapeHtml(url) + '" class="pp-upsell__image-link">'
+  +   '<img class="pp-upsell__img" src="' + escapeHtml(imageUrl) + '" alt="' + escapeHtml(product.title) + '" loading="lazy" width="80" height="80">'
+  + '</a>'
+  + '<div class="pp-upsell__info">'
+  +   '<a href="' + escapeHtml(url) + '" class="pp-upsell__title">' + escapeHtml(product.title) + '</a>'
+  +   '<span class="pp-upsell__price">$' + price + '</span>'
+  +   '<button class="pp-upsell__add" data-variant-id="' + escapeHtml(String(variantId)) + '">Add to Cart</button>'
+  + '</div></div>';
+```
+Better: build each card with DOM APIs instead of string concatenation, so there's nothing to forget to escape:
+```js
+function buildCard(product, imageUrl, price, variantId, url) {
+  const card = document.createElement('div');
+  card.className = 'pp-upsell__card';
+
+  const imgLink = Object.assign(document.createElement('a'), { href: url, className: 'pp-upsell__image-link' });
+  const img = Object.assign(document.createElement('img'), {
+    className: 'pp-upsell__img', src: imageUrl, alt: product.title, loading: 'lazy', width: 80, height: 80,
+  });
+  imgLink.appendChild(img);
+
+  const info = document.createElement('div');
+  info.className = 'pp-upsell__info';
+  const titleLink = Object.assign(document.createElement('a'), { href: url, className: 'pp-upsell__title' });
+  titleLink.textContent = product.title;
+  const priceSpan = document.createElement('span');
+  priceSpan.className = 'pp-upsell__price';
+  priceSpan.textContent = '$' + price;
+  const btn = document.createElement('button');
+  btn.className = 'pp-upsell__add';
+  btn.dataset.variantId = variantId;
+  btn.textContent = 'Add to Cart';
+  info.append(titleLink, priceSpan, btn);
+
+  card.append(imgLink, info);
+  return card;
+}
+// render(): productsEl.replaceChildren(...products.map(p => buildCard(p, ...)));
+```
+
+### T3: footer links
+Change both links to `https://`.
+
+## Suggested order of work
+1. T1 — the only real security bug here, and cheap to fix.
+2. T3 — one-line change.
+3. B1 — cosmetic.
